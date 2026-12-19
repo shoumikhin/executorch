@@ -41,7 +41,10 @@ class Sum(NodeVisitor):
         sum_input_tensors = [input_tensor_wrapper]
 
         # sum dims
-        sum_dims = cast(List[int], node.args[1])
+        # An empty dim list, as from x.sum(), reduces over every dim.
+        sum_dims = cast(List[int], node.args[1]) or list(
+            range(len(input_node.meta["val"].shape))
+        )
         sum_dims = [sum_dim % len(input_node.meta["val"].shape) for sum_dim in sum_dims]
         if QCOM_AXIS_ORDER in node.meta:
             sum_dims = [

@@ -3224,12 +3224,88 @@ class SimpleSubModules(torch.nn.Module):
         return torch.mul(lhs, rhs)
 
 
-class SumIntList(torch.nn.Module):
+class SumBool(torch.nn.Module):
+    def __init__(self, dim=-1, keepdim=False):
+        super().__init__()
+        self.dim = dim
+        self.keepdim = keepdim
+
+    def forward(self, x):
+        mask = x > 0.5
+        if self.dim is None:
+            return mask.sum()
+        return mask.sum(self.dim, keepdim=self.keepdim)
+
+
+class SumBoolMaskedScatter(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x, ids):
+        return (x > 0.5).sum(-1).masked_scatter(ids[:, 0] > 3, ids[:, 1])
+
+
+class SumBoolMaskedScatterProd(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x, ids):
+        return (x > 0.5).sum(-1).masked_scatter(ids[:, 0] > 3, ids[:, :2].prod(-1))
+
+
+class SumBoolMul(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x, ids):
+        return (x > 0.5).sum(-1) * ids[:, 0]
+
+
+class SumBoolSplit(torch.nn.Module):
     def __init__(self):
         super().__init__()
 
     def forward(self, x):
-        return torch.sum(x, dim=(2, 3), keepdim=True)
+        return (x > 0.5).sum(-1).split(1)
+
+
+class SumBoolTopk(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x):
+        return (x > 0.5).sum(-1).topk(2)
+
+
+class SumConvKeepdim(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 8, 1, bias=False)
+        # Channels of +1 and -1 weights, so on a positive input the sign of
+        # each output is clear.
+        sign = torch.tensor([1.0, -1.0]).repeat(4)
+        self.conv.weight.data = sign.reshape(8, 1, 1, 1).expand(8, 3, 1, 1).clone()
+
+    def forward(self, x):
+        return (self.conv(x) > 0).sum(1, keepdim=True)
+
+
+class SumIntMaskedScatter(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, ids):
+        return ids.sum(-1).masked_scatter(ids[:, 0] > 3, ids[:, 1])
+
+
+class SumIntList(torch.nn.Module):
+    def __init__(self, dim=(2, 3), keepdim=True):
+        super().__init__()
+        self.dim = dim
+        self.keepdim = keepdim
+
+    def forward(self, x):
+        return torch.sum(x, dim=self.dim, keepdim=self.keepdim)
 
 
 class SwapAxes(torch.nn.Module):

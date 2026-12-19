@@ -2932,6 +2932,68 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.randn([1, 4, 8, 8]),)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_sum_int_list_integer(self):
+        # PyTorch sums bools and integers to int64, which QNN computes in int32.
+        self.atol, self.rtol = 0, 0
+        # Distinct counts per row, so topk has no ties.
+        x = (torch.arange(4) < torch.tensor([[1, 3, 2], [4, 0, 2]])[..., None]) * 0.9
+        ids = torch.tensor([[3, 0, 5], [4, 2, 0]])
+        test_comb = [
+            (SumBool(), (x,), 1),  # noqa: F405
+            (SumBool(), (x[0, 1],), 1),  # noqa: F405
+            (SumBool(dim=None), (x,), 1),  # noqa: F405
+            (SumBool(dim=(0, 1, 2)), (x,), 1),  # noqa: F405
+            (SumBool(dim=None), (x[0, 0, 0],), 1),  # noqa: F405
+            (SumBoolTopk(), (x,), 1),  # noqa: F405
+            (SumBoolSplit(), (x,), 1),  # noqa: F405
+            (SumBoolMul(), (x[..., 0], ids), 1),  # noqa: F405
+            # masked_scatter runs on the CPU.
+            (SumBoolMaskedScatter(), (x[..., 0], ids), 2),  # noqa: F405
+            # The int32 copy after prod is a partition of its own.
+            (SumBoolMaskedScatterProd(), (x[..., 0], ids), 3),  # noqa: F405
+            # A keepdim sum after a conv runs channels-last, so it stays on the CPU.
+            (SumConvKeepdim(), (torch.rand(1, 3, 4, 4) + 0.1,), 1),  # noqa: F405
+            (
+                SumIntList(dim=-1, keepdim=False),  # noqa: F405
+                (torch.tensor([-7, 2, -9, 4, -2], dtype=torch.int8),),
+                1,
+            ),
+            # An int64 sum cannot be shown to stay within 2**24, so it stays
+            # exact on the CPU.
+            (
+                SumIntList(dim=-1, keepdim=False),  # noqa: F405
+                (torch.tensor([-7, 2, -9, 4, -2]),),
+                1,
+            ),
+            (
+                SumIntList(dim=-1, keepdim=False),  # noqa: F405
+                (torch.tensor([2**30, 2**30, 2**30]),),
+                1,
+            ),
+            # The int32 cast after the CPU sum is a partition of its own.
+            (SumIntMaskedScatter(), (ids,), 3),  # noqa: F405
+            (
+                SumIntList(dim=-1, keepdim=False),  # noqa: F405
+                (torch.randint(0, 255, (1, 4, 8, 8), dtype=torch.uint8),),
+                1,
+            ),
+            (
+                SumIntList(dim=-1, keepdim=False),  # noqa: F405
+                (torch.randint(-128, 127, (1, 2, 2, 2, 8), dtype=torch.int8),),
+                1,
+            ),
+            (
+                SumIntList(dim=-1, keepdim=False),  # noqa: F405
+                (torch.randint(-32768, 32767, (1, 4, 8, 8), dtype=torch.int16),),
+                1,
+            ),
+        ]
+        for i, (module, sample_input, partitions) in enumerate(test_comb):
+            with self.subTest(i=i):
+                self.lower_module_and_test_output(
+                    module, sample_input, expected_partitions=partitions
+                )
+
     def test_qnn_backend_swapaxes(self):
         module = SwapAxes(0, 1)  # noqa: F405
         sample_input = (torch.randn([1, 2, 3, 4]),)
@@ -6706,6 +6768,27 @@ class TestQNNQuantizedOperator(TestQNN):
         sample_input = (torch.randn([1, 4, 8, 8]),)
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_sum_int_list_integer(self):
+        # PyTorch sums bools to int64, which QNN computes in int32. Only the
+        # float input is quantized, so integer-only models do not apply here.
+        if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
+            self.skipTest("The LPAI quantizer has no rule for gt")
+        self.atol, self.rtol = 0, 0
+        x = (torch.arange(6).reshape(2, 3) % 5) * 0.3
+        ids = torch.tensor([[3, 0, 5], [4, 2, 0]])
+        test_comb = [
+            (SumBool(), (x,), 1),  # noqa: F405
+            (SumBoolMul(), (x, ids), 1),  # noqa: F405
+            # masked_scatter runs on the CPU.
+            (SumBoolMaskedScatter(), (x, ids), 2),  # noqa: F405
+        ]
+        for i, (module, sample_input, partitions) in enumerate(test_comb):
+            with self.subTest(i=i):
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(
+                    module, sample_input, expected_partitions=partitions
+                )
 
     def test_qnn_backend_swapaxes(self):
         module = SwapAxes(0, 1)  # noqa: F405

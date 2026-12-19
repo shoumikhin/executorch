@@ -2075,6 +2075,71 @@ class TestPasses(unittest.TestCase):
                 skip_without_qnn_sdk(self, e)
             raise
 
+    def test_integer_sums_lower_to_qnn(self):
+        class Sum(torch.nn.Module):
+            def __init__(self, reduce):
+                super().__init__()
+                self.reduce = reduce
+
+            def forward(self, x, ids):
+                return self.reduce(x, ids)
+
+        conv = torch.nn.Conv2d(2, 2, 1)
+        cases = {
+            "bool": (lambda x, ids: (x > 0.5).sum(-1), 1, True),
+            "full": (lambda x, ids: (x > 0.5).sum(), 1, True),
+            # QNN cannot build a sum of a 0-d tensor.
+            "zero_dim": (lambda x, ids: (x[0, 0] > 0.5).sum(), 2, False),
+            "masked_scatter": (
+                lambda x, ids: (x > 0.5)
+                .sum(-1)
+                .masked_scatter(ids[:, 0] > 3, ids[:, 1]),
+                2,
+                True,
+            ),
+            # count_nonzero gives ne.Scalar, which QNN has no builder for.
+            "count_nonzero": (lambda x, ids: torch.count_nonzero(ids, dim=-1), 2, True),
+            "topk_values": (lambda x, ids: (x > 0.5).sum(-1).topk(1).values, 1, True),
+            # An int64 sum may not fit in 2**24, so it stays on the CPU.
+            "int64": (lambda x, ids: ids.sum(-1), 1, False),
+            "int64_masked_scatter": (
+                lambda x, ids: ids.sum(-1).masked_scatter(ids[:, 0] > 3, ids[:, 1]),
+                3,
+                False,
+            ),
+            "float_as_int64": (lambda x, ids: x.sum(-1, dtype=torch.int64), 0, False),
+            "float_as_int64_masked_scatter": (
+                lambda x, ids: x.sum(-1, dtype=torch.int64).masked_scatter(
+                    ids[:, 0] > 3, ids[:, 1]
+                ),
+                2,
+                False,
+            ),
+            # A keepdim sum after a conv runs channels-last.
+            "conv_keepdim": (
+                lambda x, ids: (conv(x.reshape(1, 2, 2, 2)) > 0).sum(1, keepdim=True),
+                1,
+                False,
+            ),
+        }
+        sample_input = (torch.randn(2, 4), torch.randint(0, 9, (2, 4)))
+        for name, (reduce, partitions, on_qnn) in cases.items():
+            with self.subTest(name):
+                try:
+                    edge = to_edge_transform_and_lower_to_qnn(
+                        Sum(reduce).eval(), sample_input, self._htp_compiler_specs(True)
+                    )
+                except RuntimeError as e:
+                    skip_if_qnn_sdk_is_missing(self, e)
+                    raise
+                graph_module = edge.exported_program().graph_module
+                self.assertEqual(
+                    len(get_lowered_backend_modules(graph_module)), partitions
+                )
+                self.assertEqual(
+                    exir_ops.edge.aten.sum.dim_IntList in delegated_ops(edge), on_qnn
+                )
+
     def test_cast_to_float_adds_int32_step_and_quantize(self):
         quant_attrs = {
             QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
