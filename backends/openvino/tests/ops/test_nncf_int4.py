@@ -10,28 +10,27 @@ from executorch.exir.backend.backend_details import CompileSpec
 from executorch.runtime import Runtime
 
 
+class Int4Weight(torch.nn.Module):
+    """Unpacks a weight the way NNCF stores int4 weights, 2 values per uint8."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("w", torch.randint(0, 256, (4, 2), dtype=torch.uint8))
+
+    def forward(self, x):
+        unpacked = torch.stack(
+            [
+                torch.bitwise_and(self.w, 15),
+                torch.bitwise_right_shift(self.w, 4),
+            ],
+            -1,
+        ).reshape(4, 4)
+        return x @ (unpacked.float() - 8).t()
+
+
 class TestNncfInt4Weights(BaseOpenvinoOpTest):
 
     def test_pattern_is_found_per_method(self):
-        class Int4Weight(torch.nn.Module):
-            """Unpacks a weight the way NNCF stores int4 weights, 2 values per uint8."""
-
-            def __init__(self):
-                super().__init__()
-                self.register_buffer(
-                    "w", torch.randint(0, 256, (4, 2), dtype=torch.uint8)
-                )
-
-            def forward(self, x):
-                unpacked = torch.stack(
-                    [
-                        torch.bitwise_and(self.w, 15),
-                        torch.bitwise_right_shift(self.w, 4),
-                    ],
-                    -1,
-                ).reshape(4, 4)
-                return x @ (unpacked.float() - 8).t()
-
         class Shift(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -76,3 +75,26 @@ class TestNncfInt4Weights(BaseOpenvinoOpTest):
                 torch.testing.assert_close(
                     out, modules[name](x), atol=self.atol, rtol=self.rtol
                 )
+
+    def test_skipping_a_node_of_the_pattern_drops_the_pattern(self):
+        x = torch.randn(2, 4)
+        module = Int4Weight()
+        partitioner = OpenvinoPartitioner(
+            [CompileSpec("device", self.device.encode())],
+            op_names_to_skip={"aten_bitwise_and_scalar"},
+        )
+        program = to_edge_transform_and_lower(
+            torch.export.export(module, (x,)),
+            partitioner=[partitioner],
+            compile_config=EdgeCompileConfig(_check_ir_validity=False),
+        ).to_executorch()
+        # OpenVINO converts the pattern only as a whole, so its shift stays out too.
+        operators = program.executorch_program.execution_plan[0].operators
+        self.assertEqual(
+            [op.name for op in operators],
+            ["aten::bitwise_and", "aten::bitwise_right_shift"],
+        )
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        torch.testing.assert_close(
+            method.execute((x,))[0], module(x), atol=self.atol, rtol=self.rtol
+        )

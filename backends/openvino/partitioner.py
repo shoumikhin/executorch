@@ -163,8 +163,8 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         """
         Initializes the OpenvinoOperatorsSupport class.
 
-        :param op_types_to_skip: A set of operator types to skip during support checking.
-        :param op_names_to_skip: A set of operator names to skip during support checking.
+        :param op_types_to_skip: Edge op names to keep on the CPU, as in OpenvinoPartitioner.
+        :param op_names_to_skip: Edge node names to keep on the CPU, as in OpenvinoPartitioner.
         """
         if op_types_to_skip is None:
             op_types_to_skip = set()
@@ -183,7 +183,8 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         Checks if a given node is supported by OpenVINO.
 
         :param node: The FX graph node representing an operation.
-        :return: True if the node is supported, otherwise False.
+        :return: True if the node is supported, otherwise False, also when the
+            user skipped it.
         """
         # A getitem asks about its source, so each node is checked, and printed, once.
         if node not in self._supported:
@@ -206,6 +207,12 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
             inputs = node.all_input_nodes
             return bool(inputs) and self.is_node_supported(submodules, inputs[0])
 
+        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
+            print(
+                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
+            )
+            return False
+
         if node.name in self._enabled_ops_by_name:
             return True
 
@@ -220,12 +227,6 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
             return True
         else:
             print("Op not supported: ", "torch.ops." + str(op_type))
-
-        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
-            print(
-                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
-            )
-            return False
 
         return False
 
@@ -243,12 +244,16 @@ class OpenvinoPartitioner(Partitioner):
         Initializes the OpenvinoPartitioner class.
 
         :param compile_spec: A list of compile specifications for OpenVINO.
-        :param op_types_to_skip: A set of operator types to skip during partitioning.
-        :param op_names_to_skip: A set of operator names to skip during partitioning.
+        :param op_types_to_skip: A set of edge operator names to keep on the CPU,
+            such as "aten.mul.Tensor". "torch.ops.aten.mul.Tensor" and OpOverload
+            objects never match.
+        :param op_names_to_skip: A set of edge-dialect node names to keep on the
+            CPU, such as "aten_mul_tensor" (not "mul", the name torch.export gives).
+            getitem nodes follow their input and ignore both sets.
         """
         self.delegation_spec = DelegationSpec(OpenvinoBackend.__name__, compile_spec)
-        self._op_types_to_skip = op_types_to_skip
-        self._op_names_to_skip = op_names_to_skip
+        self._op_types_to_skip = op_types_to_skip or set()
+        self._op_names_to_skip = op_names_to_skip or set()
 
     def ops_to_not_decompose(
         self,
@@ -268,7 +273,17 @@ class OpenvinoPartitioner(Partitioner):
             torch.ops.aten.upsample_nearest2d.vec,
             torch.ops.aten.stack.default,
         ]
-        return (ops_not_decompose, None)
+        if ep.dialect != "EDGE":
+            return (ops_not_decompose, None)
+        # After lowering, every op kept whole must be delegated, unless the
+        # filter excludes it. A skipped one stays whole on the CPU.
+        return (ops_not_decompose, lambda node: not self._is_skipped(node))
+
+    def _is_skipped(self, node: torch.fx.Node) -> bool:
+        return node.op == "call_function" and (
+            node.target.__name__ in self._op_types_to_skip  # type: ignore[union-attr]
+            or node.name in self._op_names_to_skip
+        )
 
     def check_pattern(
         self, node: torch.fx.Node, pattern: type[PatternNode], enabled_ops: list
@@ -328,7 +343,10 @@ class OpenvinoPartitioner(Partitioner):
                 and str(node.target.__name__) == "aten.stack.default"
             ):
                 enabled_ops: list = []
-                if self.check_pattern(node, stack_node, enabled_ops):
+                # OpenVINO converts a pattern only as a whole.
+                if self.check_pattern(node, stack_node, enabled_ops) and not any(
+                    self._is_skipped(op) for op in enabled_ops
+                ):
                     enabled_ops_by_name.update(op.name for op in enabled_ops)
         return enabled_ops_by_name
 
